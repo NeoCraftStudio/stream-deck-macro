@@ -64,7 +64,7 @@ from PySide6.QtWidgets import (
 APP_NAME = "NeoCraft Macro Desk"
 # Keep in sync with MyAppVersion in installer/setup.iss — not read from
 # there automatically, this is the one place app.py itself knows its version.
-APP_VERSION = "4.6.0"
+APP_VERSION = "4.7.0"
 REPO_URL = "https://github.com/NeoCraftStudio/stream-deck-macro"
 MANUAL_URLS = {
     "en": f"{REPO_URL}/blob/master/docs/MANUAL.md",
@@ -234,6 +234,62 @@ def report_startup_problems():
 
 def warn_user(message):
     ctypes.windll.user32.MessageBoxW(None, message, APP_NAME, 0x30)  # MB_ICONWARNING
+
+
+def notify_tray(message, icon=None):
+    """Balloon from the tray icon, for things the user must see but that must
+    not block the pad.
+
+    warn_user() is a modal MessageBox: fine at startup, wrong for something
+    triggered by a key press, because it would steal focus from whatever the
+    user is playing or talking in. This never blocks, and it is deliberately
+    forgiving: before the tray icon exists (or on a system with no
+    notification area) it does nothing, and the log already has the line.
+    """
+    try:
+        tray_icon.showMessage(
+            APP_NAME,
+            message,
+            icon if icon is not None else QSystemTrayIcon.Warning,
+            6000,
+        )
+    except Exception:
+        pass
+
+
+# Paths already reported this run. A dead button pressed twenty times is one
+# problem, not twenty balloons.
+_sound_warned = set()
+
+
+def configured_sounds():
+    """Every sound action in the config, as (button, layer, path)."""
+    found = []
+    for idx, layers in (config.get("buttons") or {}).items():
+        if not isinstance(layers, dict):
+            continue
+        for layer, action in layers.items():
+            if isinstance(action, dict) and action.get("type") == "sound":
+                found.append((idx, layer, action.get("value", "")))
+    return found
+
+
+def check_sound_files():
+    """Name, at startup, every configured sound that is not on disk.
+
+    This exists because of a real failure: a folder on D: was renamed and all
+    ten sounds went silent at once. Nothing was logged, nothing was shown -
+    the only symptom was that pressing a key did nothing, which looks exactly
+    like a dead pad, a dead USB cable or a broken mixer. Checking the paths
+    at startup turns ten minutes of hardware hunting into one log line.
+    """
+    missing = [t for t in configured_sounds()
+               if not t[2] or not os.path.isfile(t[2])]
+    for idx, layer, path in missing:
+        log(f"som ausente: botão {idx}, camada {layer} -> '{path}'")
+    if missing:
+        notify_tray(tr("sound_missing_startup", n=len(missing)))
+    return missing
 
 
 def fill_missing_defaults(loaded):
@@ -511,6 +567,24 @@ por um código permanente, não pelo nome.</p>""",
     "help_repo_link": {"en": "GitHub Repository", "pt": "Repositório no GitHub"},
     "tray_open": {"en": "Open", "pt": "Abrir"},
     "tray_quit": {"en": "Quit", "pt": "Sair"},
+    "sound_file_missing": {
+        "en": "Sound file not found:\n{path}\n\nOpen the button's settings and pick it again.",
+        "pt": "Arquivo de som nao encontrado:\n{path}\n\nAbra a configuracao do botao e escolha de novo.",
+    },
+    "sound_failed": {
+        "en": "Could not play this sound:",
+        "pt": "Nao deu para tocar este som:",
+    },
+    "sound_missing_startup": {
+        "en": "{n} configured sound file(s) are not where the app expects them. "
+              "See the log for which ones.",
+        "pt": "{n} som(ns) configurado(s) nao estao onde o app espera. "
+              "Veja no log quais sao.",
+    },
+    "sound_missing_inline": {
+        "en": "This file is not at this path any more. Pick it again.",
+        "pt": "Este arquivo nao esta mais neste caminho. Escolha de novo.",
+    },
     "tray_running_bg_msg": {
         "en": "Still running in the background. Use the tray icon to reopen or quit.",
         "pt": "Continua rodando em segundo plano. Use o ícone da bandeja para reabrir ou sair.",
@@ -762,6 +836,16 @@ def execute_action(action):
         print(f"Executed {action_type}: {value}")
 
     elif action_type == "sound":
+        # Checked before opening it. A path that no longer exists is by far
+        # the most common sound failure (a moved file, a renamed folder), and
+        # until v4.7.0 its only trace was a print() that a --windowed build
+        # discards: the user got silence and no reason for it.
+        if not value or not os.path.isfile(value):
+            if value not in _sound_warned:
+                _sound_warned.add(value)
+                log(f"som não encontrado, ação ignorada: '{value}'")
+                notify_tray(tr("sound_file_missing", path=value or "(vazio)"))
+            return
         try:
             data, samplerate = sf.read(value)
             start = action.get("sound_start")
@@ -781,7 +865,10 @@ def execute_action(action):
             mic_mixer.feed_sound(data, samplerate)
             print(f"Playing sound: {value}")
         except Exception as e:
-            print(f"Sound playback failed: {e}")
+            if value not in _sound_warned:
+                _sound_warned.add(value)
+                log(f"falha ao tocar '{value}': {type(e).__name__}: {e}")
+                notify_tray(f"{tr('sound_failed')}\n{value}\n\n{e}")
 
     elif action_type == "obs_scene":
         if obs_client:
@@ -1960,6 +2047,18 @@ class ConfigDialog(QDialog):
         self.sound_browse_button.clicked.connect(self.browse_for_sound)
         self.sound_types_label = QLabel(tr("sound_types_hint"))
         self.sound_types_label.setStyleSheet("color: gray; font-size: 11px;")
+        # Shown only when the saved path points at nothing. Kept OUT of
+        # sound_widgets on purpose: those are toggled wholesale by action
+        # type, and this one also depends on whether the file is there.
+        self.sound_missing_label = QLabel(tr("sound_missing_inline"))
+        self.sound_missing_label.setStyleSheet(
+            "color: #c0392b; font-size: 11px; font-weight: bold;"
+        )
+        self.sound_missing_label.setWordWrap(True)
+        self.sound_missing_label.hide()
+        self.sound_path_edit.textChanged.connect(
+            lambda _t: self._update_sound_missing()
+        )
 
         self.sound_volume_title = QLabel(tr("volume_label"))
         self.sound_volume_slider = QSlider(Qt.Horizontal)
@@ -2003,6 +2102,7 @@ class ConfigDialog(QDialog):
         sound_path_row.addWidget(self.sound_path_edit)
         sound_path_row.addWidget(self.sound_browse_button)
         layout.addLayout(sound_path_row)
+        layout.addWidget(self.sound_missing_label)
         layout.addWidget(self.sound_types_label)
 
         vol_row = QHBoxLayout()
@@ -2049,6 +2149,7 @@ class ConfigDialog(QDialog):
             else:
                 self.sound_range.set_range(0.0, 1.0)
             self._update_sound_range_label()
+            self._update_sound_missing()
         else:
             self.value_edit.setText(saved.get("value", ""))
             self.macro_edit.setKeySequence(QKeySequence())
@@ -2062,6 +2163,7 @@ class ConfigDialog(QDialog):
         self.value_label.setVisible(not is_sound)
         for w in self.sound_widgets:
             w.setVisible(is_sound)
+        self._update_sound_missing()
 
     def browse_for_sound(self):
         path, _ = QFileDialog.getOpenFileName(self, tr("select_sound_file"), "", SOUND_FILE_FILTER)
@@ -2070,6 +2172,13 @@ class ConfigDialog(QDialog):
             self._probe_sound_duration(path)
             self.sound_range.set_range(0.0, 1.0)
             self._update_sound_range_label()
+
+    def _update_sound_missing(self):
+        path = self.sound_path_edit.text().strip()
+        gone = bool(path) and not os.path.isfile(path)
+        self.sound_missing_label.setVisible(
+            gone and self.type_box.currentData() == "sound"
+        )
 
     def _probe_sound_duration(self, path):
         try:
@@ -2770,6 +2879,9 @@ report_startup_problems()
 log(f"estado da inicialização automática: "
     f"{'ligada' if is_autostart_enabled() else 'desligada'}")
 sync_autostart_command()
+
+# With the GUI up, so the balloon has somewhere to appear.
+check_sound_files()
 
 # Last, so a failure here is reported with the GUI already up and cannot stop
 # the pad itself from working. The whole feature is optional by design.
