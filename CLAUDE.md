@@ -345,7 +345,7 @@ JRSoftware.InnoSetup`. Installer targets `{localappdata}\Programs\...`
 (`PrivilegesRequired=lowest`) — **no admin/UAC prompt**, since it's a
 per-user install. Creates a Start Menu shortcut + uninstaller; desktop
 shortcut is an opt-in checkbox. Compile with:
-`"C:\Users\<user>\AppData\Local\Programs\Inno Setup 6\ISCC.exe" installer\setup.iss`
+`"E:\Inno Setup\ISCC.exe" installer\setup.iss`
 — output lands in `dist_installer/` (gitignored, ~51MB, distribute via
 GitHub Releases, not committed to the repo).
 
@@ -936,6 +936,65 @@ project hand-rolls i18n, so the label is set explicitly from `TR`.
 Note that **Cancel does not undo an earlier Apply**; Apply commits, as it does
 elsewhere in Windows. Reverting would mean snapshotting the config on open and
 pushing the old state back to the board.
+
+### v4.7.0 (2026-12-30) — a configured path is not a file that exists
+
+Reported as "o som do macro desk não tá saindo". It was **two** faults at the
+same time, which is why it looked like dead hardware:
+
+1. `D:\6 - Jogos` was renamed to `D:\Jogos`. All ten configured sounds
+   pointed into the old name. Every one of them failed to open.
+2. The **Windows default playback device** had been set to `CABLE Input` —
+   the virtual cable. `sd.play()` plays to the default device, so even a
+   sound that loaded went into the cable and nowhere a human could hear it.
+   (Fault 2 silences all Windows audio, not just this app; only the
+   *Communications* role still pointed at the real speakers, which is why
+   Discord kept working and made the problem look app-specific.)
+
+Fault 1 was repaired in the user's `config.json` (10 paths, backup kept).
+Fault 2 is a Windows setting and was left to the user to click.
+
+**What the code learned.** The old sound branch did this:
+
+```python
+except Exception as e:
+    print(f"Sound playback failed: {e}")
+```
+
+The app ships `--windowed`. `print()` goes nowhere. So the one thing that
+could have explained the silence — "I cannot find this file" — was generated,
+discarded, and the user spent the afternoon suspecting the pad, the USB cable
+and the mixer instead. **A caught exception that is only printed is a caught
+exception that is hidden.** Every failure the user can act on goes through
+`log()`.
+
+Three changes:
+
+- **The path is checked before the file is opened**, so "the file is gone"
+  is reported as itself rather than as a generic read error.
+- **`check_sound_files()` at startup** names every configured sound that is
+  not on disk, in the log, plus one balloon with the count. A renamed folder
+  is now one log line instead of ten dead buttons.
+- **`notify_tray()`** — a balloon, deliberately not `warn_user()`'s modal
+  MessageBox. This fires on a key press; a modal dialog would steal focus
+  from the game or call the user is in the middle of. Failures are also
+  reported **once per path per run** (`_sound_warned`): a dead button pressed
+  twenty times is one problem, not twenty notifications.
+- In the button's settings dialog, a path that no longer resolves gets a
+  **red line under it** instead of looking like any other saved path.
+
+Tested in `tests/test_sound_paths.py` (20 checks) by lifting the real
+functions out of `app.py`, same trick as `test_mic_mixer.py`. Proven
+end-to-end too: a dev config with one bogus and one real sound produced
+exactly one `som ausente:` line naming the right button.
+
+**The pattern, again.** v4.5.0 closed with *"identify external resources by
+whatever the system guarantees is stable, and treat the human-readable name
+as a label."* A filesystem path is the same mistake in a different coat:
+nothing guarantees it keeps resolving, and the user reorganising their own
+drive is not a bug on their part. The app cannot prevent the break — it has
+no stable handle for a file the user picked — so the requirement is to
+**notice and say so**, immediately and by name.
 
 ### v4.6.0 (2026-10-13) — mix volume for the key sounds
 
